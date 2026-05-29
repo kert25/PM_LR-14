@@ -8,7 +8,9 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -142,9 +144,18 @@ func main() {
 		}(sensor)
 	}
 
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		sig := <-sigCh
+		log.Printf("Received signal %v, initiating graceful shutdown...", sig)
+		close(done)
+	}()
+
 	sensorWg.Wait()
 	close(readings)
 	wg.Wait()
 
-	log.Println("All sensors finished. Data collection complete.")
+	log.Println("Shutdown complete. All data flushed.")
 }
