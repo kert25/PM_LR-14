@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,6 +10,11 @@ import (
 	"os"
 	"sync"
 	"time"
+)
+
+const (
+	batchSize    = 10
+	flushTimeout = 5 * time.Second
 )
 
 type SensorReading struct {
@@ -39,33 +45,73 @@ func generateValue(cfg SensorConfig) float64 {
 	return math.Round(val*10) / 10
 }
 
-func simulateSensor(cfg SensorConfig, wg *sync.WaitGroup, file *os.File, mu *sync.Mutex) {
+func simulateSensor(cfg SensorConfig, readings chan<- SensorReading, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			reading := SensorReading{
+				SensorID:   cfg.ID,
+				SensorType: cfg.Type,
+				Value:      generateValue(cfg),
+				Unit:       cfg.Unit,
+				Timestamp:  time.Now(),
+			}
+
+			readings <- reading
+
+			interval := time.Duration(500+rand.Intn(1500)) * time.Millisecond
+			time.Sleep(interval)
+		}
+	}
+}
+
+func batchWriter(readings <-chan SensorReading, filename string, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	for i := 0; i < 20; i++ {
-		reading := SensorReading{
-			SensorID:   cfg.ID,
-			SensorType: cfg.Type,
-			Value:      generateValue(cfg),
-			Unit:       cfg.Unit,
-			Timestamp:  time.Now(),
-		}
+	file, err := os.Create(filename)
+	if err != nil {
+		log.Fatalf("Error creating file: %v", err)
+	}
+	defer file.Close()
 
-		data, err := json.Marshal(reading)
-		if err != nil {
-			log.Printf("Error marshaling reading: %v", err)
-			continue
-		}
+	writer := bufio.NewWriter(file)
+	buffer := make([]SensorReading, 0, batchSize)
+	ticker := time.NewTicker(flushTimeout)
+	defer ticker.Stop()
 
-		mu.Lock()
-		_, err = fmt.Fprintln(file, string(data))
-		mu.Unlock()
-		if err != nil {
-			log.Printf("Error writing to file: %v", err)
+	flush := func() {
+		if len(buffer) == 0 {
+			return
 		}
+		for _, r := range buffer {
+			data, err := json.Marshal(r)
+			if err != nil {
+				log.Printf("Error marshaling: %v", err)
+				continue
+			}
+			fmt.Fprintln(writer, string(data))
+		}
+		writer.Flush()
+		log.Printf("Flushed %d records to %s", len(buffer), filename)
+		buffer = buffer[:0]
+	}
 
-		interval := time.Duration(500+rand.Intn(1500)) * time.Millisecond
-		time.Sleep(interval)
+	for {
+		select {
+		case r, ok := <-readings:
+			if !ok {
+				flush()
+				return
+			}
+			buffer = append(buffer, r)
+			if len(buffer) >= batchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
 	}
 }
 
@@ -78,22 +124,27 @@ func main() {
 	}
 
 	filename := fmt.Sprintf("%s/iot_metrics_%s.json", outputDir, time.Now().Format("20060102_150405"))
-	file, err := os.Create(filename)
-	if err != nil {
-		log.Fatalf("Error creating file: %v", err)
-	}
-	defer file.Close()
-
 	log.Printf("Writing sensor data to %s", filename)
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+	readings := make(chan SensorReading, 100)
+	done := make(chan struct{})
 
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go batchWriter(readings, filename, &wg)
+
+	var sensorWg sync.WaitGroup
 	for _, sensor := range sensors {
-		wg.Add(1)
-		go simulateSensor(sensor, &wg, file, &mu)
+		sensorWg.Add(1)
+		go func(s SensorConfig) {
+			defer sensorWg.Done()
+			simulateSensor(s, readings, done)
+		}(sensor)
 	}
 
+	sensorWg.Wait()
+	close(readings)
 	wg.Wait()
+
 	log.Println("All sensors finished. Data collection complete.")
 }
