@@ -19,9 +19,10 @@ def clean_data(df: pl.DataFrame) -> pl.DataFrame:
     print()
 
     print('=== Step 3: Convert timestamp to datetime ===')
-    df = df.with_columns(
-        pl.col('timestamp').str.strptime(pl.Datetime, '%Y-%m-%dT%H:%M:%S%.f%:z')
-    )
+    if df['timestamp'].dtype == pl.Utf8:
+        df = df.with_columns(
+            pl.col('timestamp').str.to_datetime(time_zone='UTC')
+        )
     print('timestamp column converted to Datetime type')
     print()
 
